@@ -6,19 +6,30 @@ import android.app.NotificationManager
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ActivityInfo
+import android.content.pm.ServiceInfo
 import android.graphics.PixelFormat
 import android.os.Build
 import android.os.IBinder
 import android.view.Gravity
 import android.view.WindowManager
 import androidx.compose.ui.platform.ComposeView
-import androidx.lifecycle.*
+import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.LifecycleRegistry
+import androidx.lifecycle.ViewModelStore
+import androidx.lifecycle.ViewModelStoreOwner
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.setViewTreeLifecycleOwner
+import androidx.lifecycle.setViewTreeViewModelStoreOwner
 import androidx.savedstate.SavedStateRegistry
 import androidx.savedstate.SavedStateRegistryController
 import androidx.savedstate.SavedStateRegistryOwner
 import androidx.savedstate.setViewTreeSavedStateRegistryOwner
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
+import com.example.domonapperfect.theme.DomonapPerfectTheme
+import com.example.domonapperfect.ui.main.FloatingCallUI
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.onEach
@@ -26,12 +37,13 @@ import kotlinx.coroutines.flow.onEach
 class FloatingCallService : Service(), LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner {
     private var windowManager: WindowManager? = null
     private var composeView: ComposeView? = null
-    
+
     private val lifecycleRegistry = LifecycleRegistry(this)
     private val store = ViewModelStore()
     private val savedStateRegistryController = SavedStateRegistryController.create(this)
-    
+
     private var job: Job? = null
+    private var isStarted = false
 
     override val lifecycle: Lifecycle get() = lifecycleRegistry
     override val viewModelStore: ViewModelStore get() = store
@@ -44,36 +56,48 @@ class FloatingCallService : Service(), LifecycleOwner, ViewModelStoreOwner, Save
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        startForeground(2000, createNotification())
-        
+        val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+        } else {
+            0
+        }
+        ServiceCompat.startForeground(this, NOTIFICATION_ID, createNotification(), fgsType)
+
         if (composeView == null) {
             showFloatingWindow()
         }
-        
+
+        if (!isStarted) {
+            lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_START)
+            lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_RESUME)
+            isStarted = true
+        }
+
         job?.cancel()
         job = CallManager.incomingCall.onEach { callData ->
             if (callData == null) {
                 stopSelf()
             }
-        }.launchIn(CoroutineScope(Dispatchers.Main))
-        
-        lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_START)
-        lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_RESUME)
-        
+        }.launchIn(lifecycleScope)
+
         return START_NOT_STICKY
     }
 
     private fun createNotification(): Notification {
         val channelId = "floating_call_channel"
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(channelId, "Active Call Overlay", NotificationManager.IMPORTANCE_LOW)
+            val channel = NotificationChannel(
+                channelId,
+                "Окно входящего вызова",
+                NotificationManager.IMPORTANCE_LOW
+            )
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             nm.createNotificationChannel(channel)
         }
-        return androidx.core.app.NotificationCompat.Builder(this, channelId)
-            .setContentTitle("ДомоНап")
+        return NotificationCompat.Builder(this, channelId)
+            .setContentTitle("Domofon App Perfect")
             .setContentText("Входящий вызов...")
-            .setSmallIcon(android.R.drawable.ic_dialog_info)
+            .setSmallIcon(R.drawable.ic_notification_intercom)
             .build()
     }
 
@@ -84,9 +108,12 @@ class FloatingCallService : Service(), LifecycleOwner, ViewModelStoreOwner, Save
             setViewTreeViewModelStoreOwner(this@FloatingCallService)
             setViewTreeSavedStateRegistryOwner(this@FloatingCallService)
             setContent {
-                com.example.domonapperfect.theme.DomonapPerfectTheme {
-                    com.example.domonapperfect.ui.main.FloatingCallUI(
-                        onClose = { CallManager.rejectCall() }
+                DomonapPerfectTheme {
+                    FloatingCallUI(
+                        onClose = {
+                            CallManager.rejectCall()
+                            stopSelf()
+                        }
                     )
                 }
             }
@@ -106,10 +133,9 @@ class FloatingCallService : Service(), LifecycleOwner, ViewModelStoreOwner, Save
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         ).apply {
-            screenOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            screenOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
             gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            // Adjust for status bar if necessary, or let it float
-            y = 100 
+            y = 100
         }
 
         try {
@@ -121,10 +147,14 @@ class FloatingCallService : Service(), LifecycleOwner, ViewModelStoreOwner, Save
     }
 
     override fun onDestroy() {
-        super.onDestroy()
+        job?.cancel()
+        if (isStarted) {
+            lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_PAUSE)
+            lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_STOP)
+            isStarted = false
+        }
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_DESTROY)
         store.clear()
-        job?.cancel()
         if (composeView != null) {
             try {
                 windowManager?.removeView(composeView)
@@ -133,7 +163,12 @@ class FloatingCallService : Service(), LifecycleOwner, ViewModelStoreOwner, Save
             }
             composeView = null
         }
+        super.onDestroy()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
+
+    companion object {
+        private const val NOTIFICATION_ID = 2000
+    }
 }

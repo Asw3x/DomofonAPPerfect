@@ -1,59 +1,68 @@
 package com.example.domonapperfect.ui.main
 
 import androidx.annotation.OptIn
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.runtime.*
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.Alignment
 import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
-import android.webkit.WebView
-import android.webkit.WebChromeClient
-import android.webkit.WebViewClient
-import android.webkit.PermissionRequest
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.media3.common.MediaItem
-import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
-import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
-
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
-import kotlinx.coroutines.delay
-import androidx.compose.foundation.layout.Box
-import androidx.compose.ui.layout.ContentScale
-import androidx.compose.foundation.layout.size
-import androidx.compose.ui.unit.dp
 import com.example.domonapperfect.data.network.KeyResponse
+import org.webrtc.RendererCommon
+import org.webrtc.SurfaceViewRenderer
+import org.webrtc.VideoTrack
 
 @OptIn(UnstableApi::class)
 @Composable
 fun VideoPlayer(
     camera: KeyResponse,
     token: String?,
-    isMicrophoneEnabled: Boolean = false,
+    isAudioMuted: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
-    if (!camera.httpVideoUrl.isNullOrEmpty() && !camera.httpVideoUrl.endsWith("whep")) {
+    if (!camera.httpVideoUrl.isNullOrEmpty() && !camera.httpVideoUrl.endsWith("whep", ignoreCase = true)) {
         val videoUrl = camera.httpVideoUrl
-        val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+        val lifecycleOwner = LocalLifecycleOwner.current
 
-        var isVideoPlaying by remember { mutableStateOf(false) }
-        val exoPlayer = remember {
+        var isVideoPlaying by remember(videoUrl) { mutableStateOf(false) }
+        val exoPlayer = remember(videoUrl, token) {
             ExoPlayer.Builder(context).build().apply {
                 val mediaItem = MediaItem.fromUri(videoUrl)
                 if (videoUrl.startsWith("rtsp", ignoreCase = true)) {
                     val mediaSource = DefaultMediaSourceFactory(context)
                         .createMediaSource(mediaItem)
                     setMediaSource(mediaSource)
-                } else if (token != null) {
+                } else if (!token.isNullOrBlank()) {
                     val dataSourceFactory = DefaultHttpDataSource.Factory()
                         .setDefaultRequestProperties(mapOf("Authorization" to "Bearer $token"))
                     val mediaSource = DefaultMediaSourceFactory(dataSourceFactory)
@@ -62,7 +71,7 @@ fun VideoPlayer(
                 } else {
                     setMediaItem(mediaItem)
                 }
-                addListener(object : androidx.media3.common.Player.Listener {
+                addListener(object : Player.Listener {
                     override fun onRenderedFirstFrame() {
                         isVideoPlaying = true
                     }
@@ -72,7 +81,11 @@ fun VideoPlayer(
             }
         }
 
-        DisposableEffect(lifecycleOwner) {
+        LaunchedEffect(exoPlayer, isAudioMuted) {
+            exoPlayer.volume = if (isAudioMuted) 0f else 1f
+        }
+
+        DisposableEffect(lifecycleOwner, exoPlayer) {
             val observer = LifecycleEventObserver { _, event ->
                 when (event) {
                     Lifecycle.Event.ON_PAUSE -> exoPlayer.pause()
@@ -88,21 +101,23 @@ fun VideoPlayer(
         }
 
         Box(modifier = modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            AndroidView(
-                factory = {
-                    PlayerView(context).apply {
-                        player = exoPlayer
-                        useController = true
-                        keepScreenOn = true
-                        resizeMode = androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_FIT
-                    }
-                },
-                modifier = Modifier.fillMaxWidth()
-            )
-            
+            key(exoPlayer) {
+                AndroidView(
+                    factory = { ctx ->
+                        PlayerView(ctx).apply {
+                            player = exoPlayer
+                            useController = true
+                            keepScreenOn = true
+                            resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+
             if (!isVideoPlaying && !camera.videoPreview.isNullOrEmpty()) {
                 AsyncImage(
-                    model = ImageRequest.Builder(LocalContext.current)
+                    model = ImageRequest.Builder(context)
                         .data(camera.videoPreview)
                         .crossfade(true)
                         .build(),
@@ -114,36 +129,21 @@ fun VideoPlayer(
         }
     } else if (!camera.webrtcVideoUrl.isNullOrEmpty()) {
         val videoUrl = camera.webrtcVideoUrl
-        val ctx = LocalContext.current
 
-        var audioPermissionState by remember { androidx.compose.runtime.mutableStateOf(
-            androidx.core.content.ContextCompat.checkSelfPermission(ctx, android.Manifest.permission.RECORD_AUDIO) == android.content.pm.PackageManager.PERMISSION_GRANTED
-        ) }
-        
-        val registryOwner = androidx.activity.compose.LocalActivityResultRegistryOwner.current
-        
-        if (registryOwner != null && !audioPermissionState) {
-            val permissionLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
-                androidx.activity.result.contract.ActivityResultContracts.RequestPermission()
-            ) { isGranted ->
-                audioPermissionState = isGranted
-            }
-            LaunchedEffect(Unit) {
-                permissionLauncher.launch(android.Manifest.permission.RECORD_AUDIO)
-            }
+        val rtcManager = remember(videoUrl) {
+            WebRtcManager(
+                context = context,
+                token = token ?: "",
+                videoUrl = videoUrl,
+                initialAudioEnabled = !isAudioMuted
+            )
         }
+        var isVideoPlaying by remember(videoUrl) { mutableStateOf(false) }
+        val videoTrack by rtcManager.videoTrack.collectAsState()
+        val rtcError by rtcManager.error.collectAsState()
 
-        // Always show video, but WebRtcManager will only send audio if we actually have permission.
-        // Or wait, if we pass audioPermissionState to WebRtcManager, it can decide whether to add SEND_RECV.
-        // For now, we will just initialize WebRtcManager. If permission is missing, audio capture might just fail silently or log error.
-        
-        val rtcManager = remember(audioPermissionState) { WebRtcManager(ctx, token ?: "", videoUrl, audioPermissionState) }
-        var isVideoPlaying by remember { mutableStateOf(false) }
-
-        LaunchedEffect(isMicrophoneEnabled, audioPermissionState) {
-            if (audioPermissionState) {
-                rtcManager.setMicrophoneEnabled(isMicrophoneEnabled)
-            }
+        LaunchedEffect(rtcManager, isAudioMuted) {
+            rtcManager.setRemoteAudioEnabled(!isAudioMuted)
         }
 
         DisposableEffect(rtcManager) {
@@ -153,29 +153,43 @@ fun VideoPlayer(
         }
 
         Box(modifier = modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            AndroidView(
-                factory = { context ->
-                    org.webrtc.SurfaceViewRenderer(context).apply {
-                        init(rtcManager.eglBase.eglBaseContext, object : org.webrtc.RendererCommon.RendererEvents {
-                            override fun onFirstFrameRendered() {
-                                isVideoPlaying = true
-                            }
-                            override fun onFrameResolutionChanged(videoWidth: Int, videoHeight: Int, rotation: Int) {}
-                        })
-                        setScalingType(org.webrtc.RendererCommon.ScalingType.SCALE_ASPECT_FIT)
-                        setEnableHardwareScaler(true)
-                        
-                        rtcManager.onVideoTrack = { track ->
-                            track.addSink(this)
+            key(rtcManager) {
+                AndroidView(
+                    factory = { ctx ->
+                        SurfaceViewRenderer(ctx).apply {
+                            keepScreenOn = true
+                            init(rtcManager.eglBase.eglBaseContext, object : RendererCommon.RendererEvents {
+                                override fun onFirstFrameRendered() {
+                                    isVideoPlaying = true
+                                }
+
+                                override fun onFrameResolutionChanged(videoWidth: Int, videoHeight: Int, rotation: Int) {}
+                            })
+                            setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FIT)
+                            setEnableHardwareScaler(true)
                         }
-                    }
-                },
-                modifier = Modifier.fillMaxWidth()
-            )
-            
+                    },
+                    update = { renderer ->
+                        val previousTrack = renderer.tag as? VideoTrack
+                        if (previousTrack !== videoTrack) {
+                            previousTrack?.removeSink(renderer)
+                            videoTrack?.addSink(renderer)
+                            renderer.tag = videoTrack
+                        }
+                    },
+                    onRelease = { renderer ->
+                        val attachedTrack = renderer.tag as? VideoTrack
+                        attachedTrack?.removeSink(renderer)
+                        renderer.tag = null
+                        renderer.release()
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+
             if (!isVideoPlaying && !camera.videoPreview.isNullOrEmpty()) {
                 AsyncImage(
-                    model = ImageRequest.Builder(LocalContext.current)
+                    model = ImageRequest.Builder(context)
                         .data(camera.videoPreview)
                         .crossfade(true)
                         .build(),
@@ -184,12 +198,15 @@ fun VideoPlayer(
                     modifier = Modifier.fillMaxWidth()
                 )
             }
-            
-            if (!audioPermissionState) {
+
+            rtcError?.let { err ->
                 Text(
-                    text = "Микрофон отключен (нет прав)",
-                    color = androidx.compose.ui.graphics.Color.White,
-                    modifier = Modifier.align(Alignment.TopEnd).padding(8.dp)
+                    text = err,
+                    color = Color.White,
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .background(Color(0xAA800000))
+                        .padding(horizontal = 12.dp, vertical = 6.dp)
                 )
             }
         }

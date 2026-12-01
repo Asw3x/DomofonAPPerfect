@@ -1,262 +1,246 @@
 package com.example.domonapperfect
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
-import androidx.compose.ui.Modifier
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.foundation.layout.Box
-import com.example.domonapperfect.theme.DomonapPerfectTheme
-import com.example.domonapperfect.ui.main.IncomingCallScreen
-import android.Manifest
-import android.content.pm.PackageManager
-import android.os.Build
+import androidx.compose.ui.Modifier
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.domonapperfect.telecom.TelecomCallBridge
+import com.example.domonapperfect.theme.DomonapPerfectTheme
+import com.example.domonapperfect.ui.main.IncomingCallScreen
+import com.example.domonapperfect.ui.main.IntercomViewModel
+import com.example.domonapperfect.ui.main.SipManager
 import kotlinx.coroutines.launch
-import android.view.WindowManager
-import android.net.Uri
-import android.provider.Settings
-import android.os.PowerManager
-import android.content.Context
-import android.app.NotificationManager
 
 class MainActivity : ComponentActivity() {
-  override fun onCreate(savedInstanceState: Bundle?) {
-    super.onCreate(savedInstanceState)
 
-    if (intent?.action == "com.example.domonapperfect.ACTION_SHORTCUT_OPEN_DOOR") {
-        val receiverIntent = Intent(this, OpenDoorReceiver::class.java).apply {
-            action = "com.example.domonapperfect.ACTION_OPEN_DOOR"
-            intent.extras?.let { putExtras(it) }
+    private var fromCallNotificationState by mutableStateOf(false)
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        if (intent?.action == ACTION_SHORTCUT_OPEN_DOOR) {
+            val receiverIntent = Intent(this, OpenDoorReceiver::class.java).apply {
+                action = "com.example.domonapperfect.ACTION_OPEN_DOOR"
+                intent.extras?.let { putExtras(it) }
+            }
+            sendBroadcast(receiverIntent)
+            finish()
+            return
         }
-        sendBroadcast(receiverIntent)
-        finish()
-        return
-    }
 
-    // Wake up screen and show over lock screen
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-        setShowWhenLocked(true)
-        setTurnScreenOn(true)
-    } else {
-        @Suppress("DEPRECATION")
-        window.addFlags(
-            WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
-            WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
-        )
-    }
-    window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-    
-    checkAndRequestPermissions()
-    updateShortcuts()
+        fromCallNotificationState = intent?.getBooleanExtra("from_call_notification", false) == true
+        restoreCallStateFromIntent(intent)
 
-    enableEdgeToEdge()
-    setContent {
-      val application = application as DomonapApplication
-      val incomingCall by CallManager.incomingCall.collectAsState()
-      
-      var updateInfo by androidx.compose.runtime.mutableStateOf<UpdateInfo?>(null)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            setShowWhenLocked(true)
+            setTurnScreenOn(true)
+        } else {
+            @Suppress("DEPRECATION")
+            window.addFlags(
+                WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+                    WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+            )
+        }
 
-      androidx.compose.runtime.LaunchedEffect(Unit) {
-          try {
-              val packageInfo = packageManager.getPackageInfo(packageName, 0)
-              val currentVersion = packageInfo.versionName ?: "1.0"
-              val update = UpdateManager.checkForUpdates(currentVersion)
-              if (update != null) {
-                  updateInfo = update
-              }
-          } catch (e: Exception) {
-              e.printStackTrace()
-          }
-      }
+        requestInitialNotificationPermissionOnce()
+        TelecomCallBridge.ensurePhoneAccountRegistered(this)
+        lifecycleScope.launch {
+            ShortcutsHelper.updateShortcuts(this@MainActivity)
+        }
 
-      DomonapPerfectTheme {
-        Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-            Box(modifier = Modifier.fillMaxSize()) {
-                MainNavigation(application)
-                
-                updateInfo?.let { info ->
-                    androidx.compose.material3.AlertDialog(
-                        onDismissRequest = { updateInfo = null },
-                        title = { androidx.compose.material3.Text("Доступно обновление v${info.versionName}") },
-                        text = { androidx.compose.material3.Text(info.releaseNotes) },
-                        confirmButton = {
-                            androidx.compose.material3.TextButton(onClick = {
-                                UpdateManager.downloadAndInstall(this@MainActivity, info.downloadUrl, info.versionName)
-                                updateInfo = null
-                            }) {
-                                androidx.compose.material3.Text("Обновить")
-                            }
-                        },
-                        dismissButton = {
-                            androidx.compose.material3.TextButton(onClick = { updateInfo = null }) {
-                                androidx.compose.material3.Text("Отмена")
+        enableEdgeToEdge()
+        setContent {
+            val app = application as DomonapApplication
+            val incomingCall by CallManager.incomingCall.collectAsState()
+            var updateInfo by remember { mutableStateOf<UpdateInfo?>(null) }
+
+            DisposableEffect(incomingCall != null) {
+                if (incomingCall != null) {
+                    window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                } else {
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                }
+                onDispose {
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                }
+            }
+
+            LaunchedEffect(Unit) {
+                try {
+                    val packageInfo = packageManager.getPackageInfo(packageName, 0)
+                    val currentVersion = packageInfo.versionName ?: "1.0"
+                    val update = UpdateManager.checkForUpdates(currentVersion)
+                    if (update != null) {
+                        updateInfo = update
+                    }
+                } catch (e: Exception) {
+                    e.printStackTrace()
+                }
+            }
+
+            DomonapPerfectTheme {
+                Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+                    Box(modifier = Modifier.fillMaxSize()) {
+                        MainNavigation(app)
+
+                        updateInfo?.let { info ->
+                            AlertDialog(
+                                onDismissRequest = { updateInfo = null },
+                                title = { Text("Доступно обновление v${info.versionName}") },
+                                text = { Text(info.releaseNotes) },
+                                confirmButton = {
+                                    TextButton(onClick = {
+                                        UpdateManager.downloadAndInstall(this@MainActivity, info.downloadUrl, info.versionName)
+                                        updateInfo = null
+                                    }) {
+                                        Text("Обновить")
+                                    }
+                                },
+                                dismissButton = {
+                                    TextButton(onClick = { updateInfo = null }) {
+                                        Text("Отмена")
+                                    }
+                                }
+                            )
+                        }
+
+                        incomingCall?.let { callData ->
+                            val callViewModel: IntercomViewModel = viewModel(
+                                factory = IntercomViewModel.Factory(
+                                    repository = app.intercomRepository,
+                                    authRepository = app.authRepository,
+                                    settingsRepository = app.settingsRepository,
+                                    onShortcutsChanged = { ShortcutsHelper.updateShortcutsAsync(app) }
+                                )
+                            )
+
+                            IncomingCallScreen(
+                                callData = callData,
+                                viewModel = callViewModel,
+                                onAccept = {
+                                    val delaySec = callViewModel.callWindowDelaySeconds.value
+                                    callViewModel.openDoor(callData.doorId)
+                                    CallManager.markDoorOpened(callData.doorId)
+                                    CallManager.notifyCallEndedAsync(app.intercomRepository, callData.callId)
+                                    TelecomCallBridge.disconnect()
+                                    SipManager.getInstance(this@MainActivity).destroyCall()
+                                    CallManager.startPostOpenCountdown(delaySec)
+                                },
+                                onReject = {
+                                    CallManager.notifyCallEndedAsync(app.intercomRepository, callData.callId)
+                                    TelecomCallBridge.disconnect()
+                                    SipManager.getInstance(this@MainActivity).destroyCall()
+                                    CallManager.rejectCall()
+                                }
+                            )
+                        }
+
+                        LaunchedEffect(incomingCall, fromCallNotificationState) {
+                            if (incomingCall == null && fromCallNotificationState) {
+                                fromCallNotificationState = false
+                                SipManager.getInstance(this@MainActivity).destroyCall()
+                                finishAndRemoveTask()
                             }
                         }
-                    )
-                }
-                
-                incomingCall?.let { callData ->
-                    val viewModel: com.example.domonapperfect.ui.main.IntercomViewModel = androidx.lifecycle.viewmodel.compose.viewModel(
-                        factory = com.example.domonapperfect.ui.main.IntercomViewModel.Factory(application.intercomRepository, application.authRepository)
-                    )
-                    
-                    IncomingCallScreen(
-                        callData = callData,
-                        viewModel = viewModel,
-                        onAccept = {
-                            val delaySec = viewModel.callWindowDelaySeconds.value
-                            viewModel.openDoor(callData.doorId)
-                            CallManager.markDoorOpened(callData.doorId)
-                            if (callData.callId != null) {
-                                kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
-                                    application.intercomRepository.notifyCallEnded(callData.callId)
-                                }
-                            }
-                            if (delaySec > 0) {
-                                kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Main).launch {
-                                    kotlinx.coroutines.delay(delaySec * 1000L)
-                                    CallManager.acceptCall()
-                                }
-                            } else {
-                                CallManager.acceptCall()
-                            }
-                        },
-                        onReject = {
-                            if (callData.callId != null) {
-                                kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
-                                    application.intercomRepository.notifyCallEnded(callData.callId)
-                                }
-                            }
-                            CallManager.rejectCall()
-                        }
-                    )
-                }
-
-                androidx.compose.runtime.LaunchedEffect(incomingCall) {
-                    if (incomingCall == null && intent?.getBooleanExtra("from_call_notification", false) == true) {
-                        finishAndRemoveTask()
                     }
                 }
             }
         }
-      }
     }
-    // Removed CallService
-  }
 
-  override fun onNewIntent(intent: Intent) {
-      super.onNewIntent(intent)
-      if (intent.action == "com.example.domonapperfect.ACTION_SHORTCUT_OPEN_DOOR") {
-          val receiverIntent = Intent(this, OpenDoorReceiver::class.java).apply {
-              action = "com.example.domonapperfect.ACTION_OPEN_DOOR"
-              intent.extras?.let { putExtras(it) }
-          }
-          sendBroadcast(receiverIntent)
-          
-          // Clear any lingering call since they explicitly pressed a shortcut
-          CallManager.rejectCall()
-          
-          // Move task to back so it doesn't interrupt them unnecessarily,
-          // or just leave it. Moving to back makes the shortcut feel more seamless.
-          moveTaskToBack(true)
-      }
-  }
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
 
-  private fun checkAndRequestPermissions() {
-      // 1. Notifications
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-          if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-              ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.POST_NOTIFICATIONS), 101)
-          }
-      }
+        if (intent.action == ACTION_SHORTCUT_OPEN_DOOR) {
+            val receiverIntent = Intent(this, OpenDoorReceiver::class.java).apply {
+                action = "com.example.domonapperfect.ACTION_OPEN_DOOR"
+                intent.extras?.let { putExtras(it) }
+            }
+            sendBroadcast(receiverIntent)
+            SipManager.getInstance(this).destroyCall()
+            CallManager.rejectCall()
+            moveTaskToBack(true)
+            return
+        }
 
-      // 2. Full Screen Intent (Android 14+)
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-          val notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-          if (!notificationManager.canUseFullScreenIntent()) {
-              try {
-                  startActivity(Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT, Uri.parse("package:$packageName")))
-              } catch (e: Exception) {
-                  // Ignore if not supported
-              }
-          }
-      }
+        fromCallNotificationState = intent.getBooleanExtra("from_call_notification", false)
+        restoreCallStateFromIntent(intent)
+    }
 
-      // 3. Overlay permission (SYSTEM_ALERT_WINDOW)
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-          if (!Settings.canDrawOverlays(this)) {
-              try {
-                  val intent = Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))
-                  startActivity(intent)
-              } catch (e: Exception) {
-                  // Ignore if not supported
-              }
-          }
-      }
+    private fun restoreCallStateFromIntent(intent: Intent?) {
+        val doorId = intent?.getStringExtra("DOOR_ID") ?: return
+        val callId = intent.getStringExtra("CALL_ID")
+        val address = intent.getStringExtra("ADDRESS")
+        val webrtcVideoUrl = intent.getStringExtra("WEBRTC_VIDEO_URL")
+        val videoPreview = intent.getStringExtra("VIDEO_PREVIEW")
+        val sipAccount = intent.getStringExtra("SIP_ACCOUNT")
+        val sipPassword = intent.getStringExtra("SIP_PASSWORD")
+        val sipDomain = intent.getStringExtra("SIP_DOMAIN")
+        val sipPort = intent.getStringExtra("SIP_PORT")
 
-    // 4. Ignore Battery Optimizations
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-          val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-          if (!pm.isIgnoringBatteryOptimizations(packageName)) {
-              try {
-                  val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS)
-                  intent.data = Uri.parse("package:$packageName")
-                  startActivity(intent)
-              } catch (e: Exception) {
-                  // Ignore if not supported
-              }
-          }
-      }
-  }
+        val sipCredentials = if (!sipAccount.isNullOrBlank() &&
+            !sipPassword.isNullOrBlank() &&
+            !sipDomain.isNullOrBlank() &&
+            !sipPort.isNullOrBlank()
+        ) {
+            SipCredentials(sipAccount, sipPassword, sipDomain, sipPort)
+        } else {
+            null
+        }
 
-  private fun updateShortcuts() {
-      lifecycleScope.launch(kotlinx.coroutines.Dispatchers.IO) {
-          val app = application as DomonapApplication
-          if (!app.authRepository.isAuthorized()) return@launch
+        if (CallManager.incomingCall.value == null && !CallManager.isRecentlyOpened(doorId)) {
+            CallManager.setIncomingCall(
+                doorId = doorId,
+                callId = callId,
+                address = address,
+                webrtcVideoUrl = webrtcVideoUrl,
+                videoPreview = videoPreview,
+                sipCredentials = sipCredentials
+            )
+        }
+        if (sipCredentials != null) {
+            SipManager.getInstance(this).startCore(sipCredentials)
+        }
+    }
 
-          val keysResult = app.intercomRepository.getKeys()
-          val keys = keysResult.getOrNull() ?: return@launch
-          val customizations = app.intercomRepository.getDoorCustomizations()
+    private fun requestInitialNotificationPermissionOnce() {
+        val app = application as DomonapApplication
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            !app.settingsRepository.hasRequestedInitialNotificationPermission()
+        ) {
+            app.settingsRepository.setInitialNotificationPermissionRequested()
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.POST_NOTIFICATIONS), 101)
+            }
+        }
+    }
 
-          val sortedKeys = keys.sortedBy { customizations[it.id]?.orderIndex ?: 0 }.take(4)
-          
-          val shortcuts = sortedKeys.map { key ->
-              val customName = customizations[key.id]?.customName
-              val displayName = if (!customName.isNullOrBlank()) customName else key.name
-
-              val intent = Intent(this@MainActivity, OpenDoorReceiver::class.java).apply {
-                  action = "com.example.domonapperfect.ACTION_OPEN_DOOR"
-                  putExtra("KEY_ID", key.id)
-                  putExtra("DOOR_NAME", displayName)
-              }
-
-              // Since shortcuts prefer activities, we can route it through MainActivity, 
-              // or just use receiver. If receiver fails on some launchers, we use MainActivity.
-              val activityIntent = Intent(this@MainActivity, MainActivity::class.java).apply {
-                  action = "com.example.domonapperfect.ACTION_SHORTCUT_OPEN_DOOR"
-                  putExtra("KEY_ID", key.id)
-                  putExtra("DOOR_NAME", displayName)
-              }
-
-              androidx.core.content.pm.ShortcutInfoCompat.Builder(this@MainActivity, key.id)
-                  .setShortLabel(displayName)
-                  .setLongLabel("Открыть $displayName")
-                  .setIcon(androidx.core.graphics.drawable.IconCompat.createWithResource(this@MainActivity, android.R.drawable.ic_lock_idle_lock))
-                  .setIntent(activityIntent)
-                  .build()
-          }
-
-          androidx.core.content.pm.ShortcutManagerCompat.setDynamicShortcuts(this@MainActivity, shortcuts)
-      }
-  }
+    companion object {
+        const val ACTION_SHORTCUT_OPEN_DOOR = "com.example.domonapperfect.ACTION_SHORTCUT_OPEN_DOOR"
+    }
 }

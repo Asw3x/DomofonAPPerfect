@@ -1,134 +1,184 @@
 package com.example.domonapperfect.ui.main
 
 import android.content.Context
+import android.media.AudioAttributes
 import android.util.Log
+import com.example.domonapperfect.data.network.NetworkModule
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
-import org.webrtc.*
-import org.webrtc.audio.AudioDeviceModule
+import org.webrtc.AudioTrack
+import org.webrtc.DataChannel
+import org.webrtc.DefaultVideoDecoderFactory
+import org.webrtc.EglBase
+import org.webrtc.IceCandidate
+import org.webrtc.MediaConstraints
+import org.webrtc.MediaStream
+import org.webrtc.MediaStreamTrack
+import org.webrtc.PeerConnection
+import org.webrtc.PeerConnectionFactory
+import org.webrtc.RtpReceiver
+import org.webrtc.RtpTransceiver
+import org.webrtc.SdpObserver
+import org.webrtc.SessionDescription
+import org.webrtc.VideoTrack
 import org.webrtc.audio.JavaAudioDeviceModule
 import java.util.concurrent.TimeUnit
 
 class WebRtcManager(
-    private val context: Context,
+    context: Context,
     private val token: String,
     private val videoUrl: String,
-    private val hasAudioPermission: Boolean = false
+    initialAudioEnabled: Boolean = true
 ) {
+    private val appContext = context.applicationContext
     val eglBase: EglBase = EglBase.create()
     private val peerConnectionFactory: PeerConnectionFactory
     private var peerConnection: PeerConnection? = null
-    var onVideoTrack: ((VideoTrack) -> Unit)? = null
-    private val scope = CoroutineScope(Dispatchers.IO)
-    private val client = OkHttpClient.Builder().readTimeout(10, TimeUnit.SECONDS).build()
+
+    private val _videoTrack = MutableStateFlow<VideoTrack?>(null)
+    val videoTrack: StateFlow<VideoTrack?> = _videoTrack.asStateFlow()
+
+    private val _error = MutableStateFlow<String?>(null)
+    val error: StateFlow<String?> = _error.asStateFlow()
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val client = NetworkModule.sharedOkHttpClient.newBuilder()
+        .readTimeout(10, TimeUnit.SECONDS)
+        .build()
+
+    @Volatile
+    private var isReleased = false
+
+    @Volatile
+    private var isRemoteAudioEnabled = initialAudioEnabled
+
+    @Volatile
+    private var remoteAudioTrack: AudioTrack? = null
 
     init {
-        PeerConnectionFactory.initialize(
-            PeerConnectionFactory.InitializationOptions.builder(context)
-                .setEnableInternalTracer(true)
-                .createInitializationOptions()
-        )
+        ensureInitialized(appContext)
 
-        val options = PeerConnectionFactory.Options()
-        val defaultVideoEncoderFactory = DefaultVideoEncoderFactory(eglBase.eglBaseContext, true, true)
         val defaultVideoDecoderFactory = DefaultVideoDecoderFactory(eglBase.eglBaseContext)
-        
-        val audioDeviceModule = JavaAudioDeviceModule.builder(context)
-            .setUseHardwareAcousticEchoCanceler(true)
-            .setUseHardwareNoiseSuppressor(true)
+        val audioDeviceModule = JavaAudioDeviceModule.builder(appContext)
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setLegacyStreamType(android.media.AudioManager.STREAM_MUSIC)
+                    .build()
+            )
             .createAudioDeviceModule()
 
         peerConnectionFactory = PeerConnectionFactory.builder()
-            .setOptions(options)
             .setAudioDeviceModule(audioDeviceModule)
-            .setVideoEncoderFactory(defaultVideoEncoderFactory)
             .setVideoDecoderFactory(defaultVideoDecoderFactory)
             .createPeerConnectionFactory()
-            
+
         audioDeviceModule.release()
 
         startConnection()
     }
 
-    private var localAudioSource: AudioSource? = null
-    private var localAudioTrack: AudioTrack? = null
-
-    fun setMicrophoneEnabled(enabled: Boolean) {
-        if (hasAudioPermission) {
-            localAudioTrack?.setEnabled(enabled)
-            Log.d("WebRtcManager", "Microphone enabled: $enabled")
+    fun setRemoteAudioEnabled(enabled: Boolean) {
+        isRemoteAudioEnabled = enabled
+        if (!isReleased) {
+            try {
+                remoteAudioTrack?.setEnabled(enabled)
+            } catch (_: Exception) {
+            }
         }
     }
 
     private fun startConnection() {
         val rtcConfig = PeerConnection.RTCConfiguration(
             listOf(PeerConnection.IceServer.builder("stun:stun.l.google.com:19302").createIceServer())
-        )
-        rtcConfig.sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
+        ).apply {
+            sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
+        }
 
         peerConnection = peerConnectionFactory.createPeerConnection(rtcConfig, object : PeerConnection.Observer {
             override fun onSignalingChange(p0: PeerConnection.SignalingState?) {}
             override fun onIceConnectionChange(p0: PeerConnection.IceConnectionState?) {
                 Log.d("WebRtcManager", "ICE State: $p0")
             }
+
             override fun onIceConnectionReceivingChange(p0: Boolean) {}
             override fun onIceGatheringChange(p0: PeerConnection.IceGatheringState?) {}
             override fun onIceCandidate(p0: IceCandidate?) {}
             override fun onIceCandidatesRemoved(p0: Array<out IceCandidate>?) {}
-            override fun onAddStream(p0: MediaStream?) {}
+            override fun onAddStream(stream: MediaStream?) {
+                if (isReleased || stream == null) return
+                stream.videoTracks?.firstOrNull()?.let { track ->
+                    if (_videoTrack.value == null) _videoTrack.value = track
+                }
+                stream.audioTracks?.firstOrNull()?.let { track ->
+                    remoteAudioTrack = track
+                    track.setEnabled(isRemoteAudioEnabled)
+                }
+            }
+
             override fun onRemoveStream(p0: MediaStream?) {}
             override fun onDataChannel(p0: DataChannel?) {}
             override fun onRenegotiationNeeded() {}
             override fun onAddTrack(receiver: RtpReceiver?, mediaStreams: Array<out MediaStream>?) {
-                val track = receiver?.track()
-                if (track is VideoTrack) {
-                    Log.d("WebRtcManager", "Received VideoTrack")
-                    onVideoTrack?.invoke(track)
+                if (isReleased) return
+                when (val track = receiver?.track()) {
+                    is VideoTrack -> _videoTrack.value = track
+                    is AudioTrack -> {
+                        remoteAudioTrack = track
+                        track.setEnabled(isRemoteAudioEnabled)
+                    }
                 }
             }
         })
 
-        if (hasAudioPermission) {
-            // Create local audio track
-            localAudioSource = peerConnectionFactory.createAudioSource(MediaConstraints())
-            localAudioTrack = peerConnectionFactory.createAudioTrack("ARDAMSa0", localAudioSource)
-            localAudioTrack?.setEnabled(false) // Muted by default
+        // Official Domonap WHEP player is strictly RECV_ONLY (two-way talkback goes over SIP)
+        peerConnection?.addTransceiver(
+            MediaStreamTrack.MediaType.MEDIA_TYPE_AUDIO,
+            RtpTransceiver.RtpTransceiverInit(RtpTransceiver.RtpTransceiverDirection.RECV_ONLY)
+        )
+        peerConnection?.addTransceiver(
+            MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO,
+            RtpTransceiver.RtpTransceiverInit(RtpTransceiver.RtpTransceiverDirection.RECV_ONLY)
+        )
 
-            localAudioTrack?.let { track ->
-                peerConnection?.addTrack(track, listOf("ARDAMS"))
-            }
+        val constraints = MediaConstraints().apply {
+            mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", "true"))
+            mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", "true"))
         }
-
-        val audioDirection = if (hasAudioPermission) RtpTransceiver.RtpTransceiverDirection.SEND_RECV else RtpTransceiver.RtpTransceiverDirection.RECV_ONLY
-        peerConnection?.addTransceiver(MediaStreamTrack.MediaType.MEDIA_TYPE_AUDIO, RtpTransceiver.RtpTransceiverInit(audioDirection))
-        peerConnection?.addTransceiver(MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO, RtpTransceiver.RtpTransceiverInit(RtpTransceiver.RtpTransceiverDirection.RECV_ONLY))
-
-        val constraints = MediaConstraints()
-        constraints.mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", "true"))
-        constraints.mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", "true"))
 
         peerConnection?.createOffer(object : SdpObserver {
             override fun onCreateSuccess(offer: SessionDescription?) {
-                if (offer != null) {
-                    Log.d("WebRtcManager", "Offer created")
-                    peerConnection?.setLocalDescription(object : SdpObserver {
-                        override fun onCreateSuccess(p0: SessionDescription?) {}
-                        override fun onSetSuccess() {
-                            Log.d("WebRtcManager", "Local desc set")
+                if (isReleased || offer == null) return
+                peerConnection?.setLocalDescription(object : SdpObserver {
+                    override fun onCreateSuccess(p0: SessionDescription?) {}
+                    override fun onSetSuccess() {
+                        if (!isReleased) {
                             sendOfferToWhep(offer)
                         }
-                        override fun onCreateFailure(p0: String?) {}
-                        override fun onSetFailure(p0: String?) {}
-                    }, offer)
-                }
+                    }
+
+                    override fun onCreateFailure(p0: String?) {}
+                    override fun onSetFailure(err: String?) {
+                        Log.e("WebRtcManager", "setLocalDescription failed: $err")
+                        _error.value = "Ошибка WebRTC (SDP)"
+                    }
+                }, offer)
             }
+
             override fun onSetSuccess() {}
-            override fun onCreateFailure(p0: String?) {}
+            override fun onCreateFailure(err: String?) {
+                Log.e("WebRtcManager", "createOffer failed: $err")
+                _error.value = "Не удалось создать WebRTC offer"
+            }
+
             override fun onSetFailure(p0: String?) {}
         }, constraints)
     }
@@ -136,48 +186,90 @@ class WebRtcManager(
     private fun sendOfferToWhep(offer: SessionDescription) {
         scope.launch {
             try {
-                var baseUrl = videoUrl
-                if (!baseUrl.endsWith("/")) baseUrl += "/"
-                baseUrl += "whep"
+                if (isReleased) return@launch
+                val normalizedBase = videoUrl.trimEnd('/')
+                val whepUrl = if (normalizedBase.endsWith("/whep", ignoreCase = true)) {
+                    normalizedBase
+                } else {
+                    "$normalizedBase/whep"
+                }
 
-                Log.d("WebRtcManager", "Sending POST to $baseUrl")
                 val request = Request.Builder()
-                    .url(baseUrl)
+                    .url(whepUrl)
                     .post(offer.description.toRequestBody("application/sdp".toMediaType()))
                     .header("Authorization", "Bearer $token")
                     .build()
 
                 client.newCall(request).execute().use { response ->
+                    if (isReleased) return@launch
                     if (!response.isSuccessful) {
                         Log.e("WebRtcManager", "WHEP Error: ${response.code} ${response.message}")
+                        _error.value = "Видеопоток недоступен (${response.code})"
                         return@launch
                     }
                     val answerSdp = response.body?.string()
-                    if (!answerSdp.isNullOrEmpty()) {
-                        Log.d("WebRtcManager", "Received Answer SDP")
+                    if (!answerSdp.isNullOrEmpty() && !isReleased) {
                         val answer = SessionDescription(SessionDescription.Type.ANSWER, answerSdp)
                         peerConnection?.setRemoteDescription(object : SdpObserver {
                             override fun onCreateSuccess(p0: SessionDescription?) {}
                             override fun onSetSuccess() {
                                 Log.d("WebRtcManager", "Remote desc set successfully")
                             }
+
                             override fun onCreateFailure(p0: String?) {}
-                            override fun onSetFailure(p0: String?) {}
+                            override fun onSetFailure(err: String?) {
+                                Log.e("WebRtcManager", "setRemoteDescription failed: $err")
+                                _error.value = "Ошибка установки видеопотока"
+                            }
                         }, answer)
                     }
                 }
             } catch (e: Exception) {
-                Log.e("WebRtcManager", "WHEP Exception: ${e.message}")
+                if (!isReleased) {
+                    Log.e("WebRtcManager", "WHEP Exception: ${e.message}")
+                    _error.value = "Ошибка подключения к камере"
+                }
             }
         }
     }
 
     fun release() {
-        localAudioTrack?.dispose()
-        localAudioSource?.dispose()
-        peerConnection?.close()
-        peerConnection?.dispose()
-        peerConnectionFactory.dispose()
-        eglBase.release()
+        if (isReleased) return
+        isReleased = true
+        scope.cancel()
+        _videoTrack.value = null
+        remoteAudioTrack = null
+        try {
+            peerConnection?.close()
+            peerConnection?.dispose()
+        } catch (_: Exception) {
+        }
+        try {
+            peerConnectionFactory.dispose()
+        } catch (_: Exception) {
+        }
+        try {
+            eglBase.release()
+        } catch (_: Exception) {
+        }
+    }
+
+    companion object {
+        @Volatile
+        private var isFactoryInitialized = false
+
+        private fun ensureInitialized(context: Context) {
+            if (isFactoryInitialized) return
+            synchronized(this) {
+                if (!isFactoryInitialized) {
+                    PeerConnectionFactory.initialize(
+                        PeerConnectionFactory.InitializationOptions.builder(context.applicationContext)
+                            .setEnableInternalTracer(false)
+                            .createInitializationOptions()
+                    )
+                    isFactoryInitialized = true
+                }
+            }
+        }
     }
 }
